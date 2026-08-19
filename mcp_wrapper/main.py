@@ -1,9 +1,11 @@
 """MCP server wrapping the api-rag RAG service — minimal version.
 
+Works with mcp 1.x (required by mcpo bridge for OpenWebUI).
+
 Usage
 -----
   python -m mcp_wrapper.main                  # stdio (Hermes config.yaml)
-  python -m mcp_wrapper.main --sse            # HTTP/SSE (OpenWebUI / any client)
+  python -m mcp_wrapper.main --sse            # HTTP/SSE (OpenWebUI / mcpo)
 
 Required env vars
 -----------------
@@ -24,22 +26,8 @@ from __future__ import annotations
 import os
 import json
 import httpx
-import sys
-import asyncio
 
-from mcp.server import Server
-from mcp.server.context import ServerRequestContext
-from mcp.server.sse import SseServerTransport
-from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, TextContent, Tool, ListToolsResult
-from mcp_types._types import ListToolsRequest, CallToolRequest
-
-from starlette.applications import Starlette
-from starlette.routing import Route, Mount
-from starlette.requests import Request
-from starlette.responses import Response
-from starlette.middleware import Middleware
-from starlette.middleware.cors import CORSMiddleware
+from mcp.server.fastmcp import FastMCP
 
 # ── Configuration ──────────────────────────────────────────────────
 
@@ -51,54 +39,22 @@ MCP_PORT: int = int(os.getenv("MCP_PORT", "8085"))
 def _auth_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {RAG_AUTH_TOKEN}", "Content-Type": "application/json"}
 
-# ── Tool definitions ───────────────────────────────────────────────
 
-TOOLS: list[Tool] = [
-    Tool(
-        name="rag_chat",
-        title="RAG Chat",
-        description="Query the RAG knowledge base (chat/completions).",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "User question."},
-                "stream": {"type": "boolean", "description": "Stream the response.", "default": False},
-            },
-            "required": ["query"],
-        },
-    ),
-    Tool(
-        name="rag_health",
-        title="RAG Health",
-        description="Check RAG service health.",
-        inputSchema={"type": "object", "properties": {}},
-    ),
-    Tool(
-        name="rag_list_models",
-        title="RAG Models",
-        description="List available RAG models.",
-        inputSchema={"type": "object", "properties": {}},
-    ),
-    Tool(
-        name="rag_get_extract",
-        title="RAG Get Extract",
-        description="Retrieve a stored source extract by ID.",
-        inputSchema={
-            "type": "object",
-            "properties": {
-                "extract_id": {"type": "string", "description": "Extract ID from a prior rag_chat response."},
-            },
-            "required": ["extract_id"],
-        },
-    ),
-]
+# ── MCP App ─────────────────────────────────────────────────────────
 
-# ── Handlers ───────────────────────────────────────────────────────
+mcp = FastMCP(
+    name="api-rag",
+    instructions="Minimal MCP wrapper for api-rag RAG service.",
+    host="0.0.0.0",
+    port=MCP_PORT,
+    sse_path="/sse",
+    message_path="/messages",
+)
 
-async def _call_rag_chat(args: dict) -> str:
-    """Call POST /v1/chat/completions."""
-    query: str = args.get("query", "")
-    stream: bool = args.get("stream", False)
+
+@mcp.tool()
+async def rag_chat(query: str, stream: bool = False) -> str:
+    """Query the RAG knowledge base (chat/completions)."""
     if not query:
         return "Error: 'query' is required."
 
@@ -134,7 +90,9 @@ async def _call_rag_chat(args: dict) -> str:
         return f"Error: {exc}"
 
 
-async def _call_rag_health() -> str:
+@mcp.tool()
+async def rag_health() -> str:
+    """Check RAG service health."""
     try:
         with httpx.Client(timeout=10.0) as client:
             resp = client.get(f"{RAG_API_URL}/healthz")
@@ -144,7 +102,9 @@ async def _call_rag_health() -> str:
         return f"Error: {exc}"
 
 
-async def _call_rag_list_models() -> str:
+@mcp.tool()
+async def rag_list_models() -> str:
+    """List available RAG models."""
     try:
         with httpx.Client(timeout=10.0) as client:
             resp = client.get(f"{RAG_API_URL}/v1/models")
@@ -154,98 +114,37 @@ async def _call_rag_list_models() -> str:
         return f"Error: {exc}"
 
 
-async def _call_rag_get_extract(args: dict) -> str:
-    eid = args.get("extract_id", "")
-    if not eid:
+@mcp.tool()
+async def rag_get_extract(extract_id: str) -> str:
+    """Retrieve a stored source extract by ID."""
+    if not extract_id:
         return "Error: 'extract_id' required."
     try:
         with httpx.Client(timeout=10.0) as client:
-            resp = client.get(f"{RAG_API_URL}/extract/{eid}")
+            resp = client.get(f"{RAG_API_URL}/extract/{extract_id}")
             resp.raise_for_status()
             return json.dumps(resp.json(), indent=2)
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
-            return f"Not found: extract '{eid}'"
+            return f"Not found: extract '{extract_id}'"
         return f"HTTP {exc.response.status_code}: {exc.response.text[:300]}"
     except Exception as exc:
         return f"Error: {exc}"
 
-_HANDLERS: dict[str, callable] = {
-    "rag_chat": _call_rag_chat,
-    "rag_health": _call_rag_health,
-    "rag_list_models": _call_rag_list_models,
-    "rag_get_extract": _call_rag_get_extract,
-}
 
-# ── MCP v2 callbacks ──────────────────────────────────────────────
+# ── Entry point ────────────────────────────────────────────────────
 
-async def _on_list_tools(_ctx: ServerRequestContext, _params: ListToolsRequest | None) -> ListToolsResult:
-    return ListToolsResult(tools=TOOLS)
-
-async def _on_call_tool(_ctx: ServerRequestContext, params: CallToolRequest) -> CallToolResult:
-    name = params.name
-    args = params.arguments or {}
-    handler = _HANDLERS.get(name)
-    if not handler:
-        return CallToolResult(content=[TextContent(type="text", text=f"Unknown tool: {name}")])
-    try:
-        return CallToolResult(content=[TextContent(type="text", text=await handler(args))])
-    except Exception as exc:
-        return CallToolResult(content=[TextContent(type="text", text=f"Error: {exc}")], isError=True)
-
-# ── App ───────────────────────────────────────────────────────────
-
-app = Server(name="api-rag", description="Minimal MCP wrapper for api-rag RAG service.")
-app.add_request_handler("tools/list", ListToolsRequest, _on_list_tools)
-app.add_request_handler("tools/call", CallToolRequest, _on_call_tool)
-
-async def _run_stdio():
-    async with stdio_server() as (rs, ws):
-        await app.run(rs, ws, app.create_initialization_options())
-
-# ── Starlette app — exposed as uvicorn factory for HTTP/SSE mode ──
-
-_sse = SseServerTransport("/messages/")
-
-
-async def _handle_sse(request: Request) -> Response:
-    async with _sse.connect_sse(
-        request.scope, request.receive, request._send
-    ) as streams:
-        await app.run(streams[0], streams[1], app.create_initialization_options())
-    return Response()
-
-
-_starlette_app = Starlette(
-    routes=[
-        Route("/sse", endpoint=_handle_sse, methods=["GET"]),
-        Mount("/messages/", app=_sse.handle_post_message),
-    ],
-    middleware=[
-        Middleware(
-            CORSMiddleware,
-            allow_origins=["*"],
-            allow_methods=["GET", "POST", "OPTIONS"],
-            allow_headers=["*"],
-        )
-    ],
-)
-
-
-def _create_app():
-    """Uvicorn factory: returns the Starlette app instance."""
-    return _starlette_app
+def _run_sse():
+    """Run the MCP server in SSE mode (HTTP)."""
+    import uvicorn
+    app = mcp.sse_app()
+    uvicorn.run(app, host="0.0.0.0", port=MCP_PORT, log_level="info")
 
 
 if __name__ == "__main__":
+    import sys
     if "--sse" in sys.argv:
-        import uvicorn
-        uvicorn.run(
-            "mcp_wrapper.main:_create_app",
-            host="0.0.0.0",
-            port=MCP_PORT,
-            factory=True,
-            log_level="info",
-        )
+        _run_sse()
     else:
-        asyncio.run(_run_stdio())
+        import asyncio
+        asyncio.run(mcp.run_stdio_async())

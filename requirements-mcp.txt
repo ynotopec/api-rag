@@ -1,4 +1,9 @@
 # MCP server dependencies for api-rag
 # Install alongside the main api-rag requirements:
 #   pip install -r requirements.txt -r requirements-mcp.txt
-mcp>=2.0.0
+# mcpo is OpenWebUI bridge (optional, install separately):
+#   pip install mcpo
+
+# NOTE: mcpo requires mcp 1.x (incompatible with mcp 2.0).
+# Use mcp 1.x for OpenWebUI compatibility, or 2.0.x for Hermes stdio only.
+mcp>=1.17,<2.0
