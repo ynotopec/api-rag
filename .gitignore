@@ -1,0 +1,15 @@
+# Secrets — ne JAMAIS commiter
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Données locales
+vectorstore_db/
+*.log
