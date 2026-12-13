@@ -50,13 +50,6 @@ try:
 except ImportError:
     SEMANTIC_CHUNKER_AVAILABLE = False
 
-# Try to import RapidFuzz for fast string matching, fallback to standard if missing
-try:
-    from rapidfuzz import fuzz
-    RAPIDFUZZ_AVAILABLE = True
-except ImportError:
-    RAPIDFUZZ_AVAILABLE = False
-
 # ===============================
 # Configuration & Environment
 # ===============================
@@ -668,11 +661,11 @@ def _format_chunks_trace(chunks: List[Dict[str, Any]]) -> str:
     for chunk in chunks:
         idx = chunk.get("rank", "?")
         source = chunk.get("source", "unknown")
-        excerpt = str(chunk.get("excerpt", "")).replace("\n", " ").strip()
+        excerpt = str(chunk.get("excerpt", "")).rstrip()
         if len(excerpt) > 320:
             excerpt = excerpt[:317].rstrip() + "..."
         lines.append(f"- **[{idx}]** `{source}`  ")
-        lines.append(f"  > {excerpt}")
+        lines.extend(f"  > {line}" for line in excerpt.splitlines())
 
     result = "\n".join(lines)
     _cache_set(_chunks_trace_cache, cache_key, result)
@@ -934,11 +927,13 @@ async def _call_upstream_llm(
 # Logic: RAG Core
 # ===============================
 async def _classify_query(query: str) -> str:
-    if not ENABLE_QUERY_CLASSIFICATION: 
-        return "RAG"
-    # Simple heuristic fallback to avoid latency
-    if len(query.split()) < 3: return "CHAT"
-    return "RAG" # Assume RAG by default for strictness
+    # Short identifiers and error codes are often the most precise queries.
+    greeting = query.casefold().strip().rstrip("!.? ").strip()
+    if ENABLE_QUERY_CLASSIFICATION and greeting in {
+        "bonjour", "bonsoir", "salut", "merci", "hello", "hi", "thanks", "thank you",
+    }:
+        return "CHAT"
+    return "RAG"
 
 
 async def _rewrite_query(history_str: str, current_query: str) -> str:
@@ -980,52 +975,40 @@ async def _hyde_expand(query: str) -> str:
     return hyde_doc
 
 
-def _fast_deduplicate(docs: List[Document]) -> List[Document]:
-    """
-    Deduplicates documents using Jaccard Similarity (or RapidFuzz) 
-    instead of heavy embedding calculations.
-    """
-    unique_docs = []
-    seen_hashes = set()
-    
-    for doc in docs:
-        # 1. Fast Hash Check (Exact Duplicates)
-        content = doc.page_content
-        doc_hash = hashlib.md5(content.encode()).hexdigest()
-        
-        if doc_hash in seen_hashes:
-            continue
-            
-        # 2. Fuzzy Check (Near Duplicates)
-        is_duplicate = False
-        if RAPIDFUZZ_AVAILABLE and len(unique_docs) < 20: # Limit fuzzy check to small sets for speed
-            for kept_doc in unique_docs:
-                ratio = fuzz.ratio(content, kept_doc.page_content)
-                if ratio > 90: # 90% similar
-                    is_duplicate = True
-                    break
-        
-        if not is_duplicate:
-            unique_docs.append(doc)
-            seen_hashes.add(doc_hash)
-            
-    return unique_docs
+def _chunk_key(doc: Document) -> Tuple[str, str, str]:
+    """Keep identical text from distinct procedures as separate candidates."""
+    return (
+        str(doc.metadata.get("source", "")),
+        str(doc.metadata.get("parent_chunk_id", "")),
+        doc.page_content,
+    )
 
 
 def _reciprocal_rank_fusion(results_list: List[List[Document]], k=60) -> List[Document]:
-    """Combines results from multiple lists."""
+    """Give each chunk at most one vote per independent ranking."""
     scores = {}
     doc_map = {}
-    
     for docs in results_list:
-        for rank, doc in enumerate(docs):
-            # Use hash as ID
-            doc_id = hashlib.md5(doc.page_content.encode()).hexdigest()
-            doc_map[doc_id] = doc
-            scores[doc_id] = scores.get(doc_id, 0) + (1 / (k + rank + 1))
-            
-    sorted_ids = sorted(scores.keys(), key=lambda x: scores[x], reverse=True)
-    return [doc_map[id] for id in sorted_ids]
+        seen = set()
+        for rank, doc in enumerate(docs, start=1):
+            key = _chunk_key(doc)
+            if key in seen:
+                continue
+            seen.add(key)
+            # Original dense results come first and carry query-specific scores.
+            doc_map.setdefault(key, doc)
+            scores[key] = scores.get(key, 0.0) + 1 / (k + rank)
+
+    return [doc_map[key] for key in sorted(scores, key=scores.get, reverse=True)]
+
+
+def _lexical_matches(retriever: BM25Retriever, query: str) -> List[Document]:
+    # BM25 fills the top k even when no query term occurs in a document.
+    terms = set(retriever.preprocess_func(query))
+    return [
+        doc for doc in retriever.invoke(query)
+        if not terms.isdisjoint(retriever.preprocess_func(doc.page_content))
+    ]
 
 
 def _rerank_documents(query: str, docs: List[Document]) -> List[Document]:
@@ -1081,7 +1064,7 @@ def _expand_parent_chunks(docs: List[Document]) -> List[Document]:
         parent_id = doc.metadata.get("parent_chunk_id")
         parent_doc = _parent_docs.get(parent_id) if parent_id else None
         if parent_doc is None:
-            identity = hashlib.sha256(doc.page_content.encode("utf-8")).hexdigest()
+            identity = hashlib.sha256(json.dumps(_chunk_key(doc)).encode("utf-8")).hexdigest()
             parent_content = doc.page_content
             parent_id = identity
             parent_metadata = dict(doc.metadata)
@@ -1125,18 +1108,19 @@ async def _retrieve_pipeline(messages: List[ChatMessage]) -> Dict[str, Any]:
                 lambda: _vector.similarity_search_with_score(user_query, k=MMR_K)
             )
             for doc, score in scored:
-                doc.metadata["_retrieval_score"] = float(score)
-                # FAISS distance -> confidence-like score in [0,1]
-                doc.metadata["_retrieval_confidence"] = 1.0 / (1.0 + max(float(score), 0.0))
-                res.append(doc)
-        if ENABLE_HYBRID_SEARCH and _bm25_retriever:
-             res.extend(await asyncio.get_event_loop().run_in_executor(
-                _executor, _bm25_retriever.invoke, user_query
-            ))
+                # FAISS may return the same Document instance across requests.
+                metadata = dict(doc.metadata)
+                metadata["_retrieval_score"] = float(score)
+                metadata["_retrieval_confidence"] = 1.0 / (1.0 + max(float(score), 0.0))
+                res.append(Document(page_content=doc.page_content, metadata=metadata))
         return res
 
-    original_search_task = asyncio.create_task(search_original())
-    
+    tasks.append(asyncio.create_task(search_original()))
+    if ENABLE_HYBRID_SEARCH and _bm25_retriever:
+        tasks.append(asyncio.get_running_loop().run_in_executor(
+            _executor, _lexical_matches, _bm25_retriever, user_query
+        ))
+
     # Task B: Query Rewriting & HyDE (Parallel with search)
     rewritten_query = user_query
     
@@ -1176,28 +1160,15 @@ async def _retrieve_pipeline(messages: List[ChatMessage]) -> Dict[str, Any]:
                 return []
             tasks.append(asyncio.create_task(search_hyde()))
 
-    # 3. Gather All Results
-    # Include the original search which started first
-    all_results_raw = [await original_search_task]
-    if tasks:
-        secondary_results = await asyncio.gather(*tasks)
-        all_results_raw.extend(secondary_results)
-    
-    # 4. Fusion & Deduplication (CPU Bound -> Thread Pool)
+    # Each retriever starts at rank one, regardless of completion order.
+    rankings = await asyncio.gather(*tasks)
+
     def process_results():
-        # Flatten
-        flat_results = [docs for docs in all_results_raw if docs]
-        if not flat_results: return []
-        
-        # RRF Fusion
-        fused = _reciprocal_rank_fusion(flat_results)
-        
-        # Fast Dedup
-        deduped = _fast_deduplicate(fused)
+        fused = _reciprocal_rank_fusion(rankings)
 
         # Rank precise small matches first. Expanding before reranking would
         # dilute exact variables and commands inside their larger procedures.
-        ranked_small_docs = _rerank_documents(rewritten_query, deduped)
+        ranked_small_docs = _rerank_documents(rewritten_query, fused)
 
         # Add parent context only after ranking, then collapse sibling matches.
         expanded = _expand_parent_chunks(ranked_small_docs)
@@ -1213,14 +1184,12 @@ async def _retrieve_pipeline(messages: List[ChatMessage]) -> Dict[str, Any]:
     formatted_chunks = []
     chunks_trace: List[Dict[str, Any]] = []
     for i, doc in enumerate(final_docs):
-        # Petit nettoyage : retirer les sauts de ligne excessifs dans le chunk lui-même
-        clean_content = " ".join(doc.page_content.split())
-        matched_content = " ".join(
-            str(doc.metadata.get("matched_small_chunk", doc.page_content)).split()
-        )
+        # Indentation and line breaks carry meaning in code and procedures.
+        parent_content = doc.page_content
+        matched_content = str(doc.metadata.get("matched_small_chunk", parent_content))
         formatted_chunks.append(
             f"[Excerpt {i+1} - precise match]: {matched_content}\n"
-            f"[Excerpt {i+1} - parent context]: {clean_content}"
+            f"[Excerpt {i+1} - parent context]: {parent_content}"
         )
         chunks_trace.append(
             {
@@ -1230,7 +1199,7 @@ async def _retrieve_pipeline(messages: List[ChatMessage]) -> Dict[str, Any]:
                 "page": doc.metadata.get("page", ""),
                 "score": doc.metadata.get("_retrieval_score", None),
                 "confidence": doc.metadata.get("_retrieval_confidence", None),
-                "excerpt": clean_content,
+                "excerpt": parent_content,
                 "matched_excerpt": matched_content,
             }
         )

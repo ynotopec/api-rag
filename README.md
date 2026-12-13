@@ -148,6 +148,15 @@ BM25_K=6
 ```
 
 Set `ENABLE_HYBRID_SEARCH=false` only when dense-only retrieval is desired.
+Each dense and lexical ranking contributes independently to reciprocal rank
+fusion. BM25 results without a matching term are discarded. Identical text in
+different parents stays distinct through reranking. Prompts and citations
+preserve line breaks and indentation from the indexed chunks.
+
+Short queries such as `RAG_TOP_K` and `erreur 503` search the index. By default
+only a small set of standalone greetings and thanks bypass retrieval. Set
+`ENABLE_QUERY_CLASSIFICATION=false` to search on every request.
+
 Reranking is enabled by default with the external
 `BAAI/bge-reranker-v2-m3` model.
 
