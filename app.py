@@ -382,12 +382,16 @@ def _ensure_vectorstore():
 def _build_index():
     global _vector, _bm25_retriever, _all_docs, _parent_docs, _last_ingestion_mtime
     docs = _collect_ingestion_documents()
+    docs = [doc for doc in docs if (doc.page_content or "").strip()]
+    if docs:
+        docs, parent_docs = _split_documents_hierarchically(docs)
+    else:
+        docs, parent_docs = [], {}
+
     if not docs:
         logger.warning("No ingestion documents found. Creating empty index.")
         docs = [Document(page_content="Welcome to the RAG system.", metadata={"source": "system"})]
         parent_docs = {}
-    else:
-        docs, parent_docs = _split_documents_hierarchically(docs)
 
     embeddings = _get_embeddings()
     _vector = FAISS.from_documents(docs, embeddings)
